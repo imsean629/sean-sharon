@@ -48,6 +48,7 @@ cd /home/claude/work/survey && python3 build.py "<웹앱 URL>" && python3 test.p
 - 구글 시트 안 씀. PeerJS(WebRTC, 공용 시그널링 0.peerjs.com)로 기기끼리 직접 연결. 태블릿 피어 ID = 'sean-sharon-chiptable-v1-<코드>-table', 폰은 같은 코드로 접속.
 - 태블릿이 상태의 주인(localStorage 'chip_state_<코드>'에 저장 → 새로고침해도 유지). 폰은 bet/check/fold만 보냄.
 - 휴대폰 2대 모드: Sean 폰이 태블릿 대신 상태의 주인(duoHost, 같은 '-table' 피어 ID 사용). 두 폰 모두 가운데 팟과 진행 버튼이 보이고, Sharon 폰의 진행 버튼은 {t:'ctl'}로 전달(허용 목록만). 상태에 duo:true가 실려 와서 화면이 바뀜. 테스트 `python3 test_duo.py`.
+- 직접 연결(WebRTC)이 5초 안에 안 되면 공용 MQTT 서버(broker.emqx.io → broker.hivemq.com, wss)로 중계. 5G/LTE처럼 직접 연결이 막힌 망 대비. 오가는 내용은 이름(Sean/Sharon)과 칩 숫자뿐이고 암호화된 비공개 채널은 아님. 테스트 `node mqttserver.js`(127.0.0.1:1884) + `python3 test_relay.py`.
 - 3초마다 hb 신호, 10초 무응답이면 끊고 다시 연결(화면 꺼짐·앱 전환 대비).
 - 칩 10/50/100/500, 시작 1,000, 블라인드 10/20 (헤즈업: 딜러=SB). 되돌리기 40단계.
 - 폰 연결이 안 되면 설정의 「태블릿에서 직접 칩 놓기」(위 자리는 180° 회전).

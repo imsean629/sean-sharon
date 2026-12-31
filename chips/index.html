@@ -390,31 +390,33 @@ button,input{font-family:inherit}
     role = 'table'; show('s-table'); document.title = '칩 테이블 · 테이블';
     loadS(); renderTable(null); hostOpen(); awake();
   }
+  // 휴대폰 한 대가 들어옴 (직접 연결이든 중계든 같음)
+  function accept(c){
+    c.on('data', function(m){
+      if (!m || !m.t) return;
+      c.seen = Date.now();
+      if (m.t === 'hb') { c.hb = true; return; }
+      if (m.t === 'hello' && NAMES.indexOf(m.who) >= 0) {
+        if (duoHost && m.who === me) { c.send({ t: 'dup' }); return; }
+        if (conns[m.who] && conns[m.who] !== c) try { conns[m.who].close(); } catch (e) {}
+        conns[m.who] = c; c.who = m.who; connInfo(); c.send({ t: 'state', s: pub(), ev: { type: 'hello' } }); toast(m.who + ' 휴대폰 연결됨');
+        return;
+      }
+      if (!c.who) return;
+      if (m.t === 'bet') act({ t: 'bet', who: c.who, amt: m.amt });
+      if (m.t === 'check') act({ t: 'check', who: c.who });
+      if (m.t === 'fold') act({ t: 'fold', who: c.who });
+      if (m.t === 'ctl' && duoHost) ctl(m.a);
+    });
+    c.on('close', function(){ if (conns[c.who] === c) { conns[c.who] = null; connInfo(); } });
+    c.on('error', function(){});
+  }
   var hostTries = 0;
   function hostOpen(){
     if (typeof Peer === 'undefined') { connInfo(duoHost ? '연결 불가' : '연결 라이브러리를 못 불러왔어요 · 설정에서 「태블릿에서 직접」을 켜세요'); return; }
     hostPeer = new Peer(PREFIX + code + '-table', PEER_OPTS);
-    hostPeer.on('open', function(){ hostTries = 0; connInfo(); if (duoHost && !PS) selfState({ type: 'hello' }); });
-    hostPeer.on('connection', function(c){
-      c.on('data', function(m){
-        if (!m || !m.t) return;
-        c.seen = Date.now();
-        if (m.t === 'hb') { c.hb = true; return; }
-        if (m.t === 'hello' && NAMES.indexOf(m.who) >= 0) {
-          if (duoHost && m.who === me) { c.send({ t: 'dup' }); return; }
-          if (conns[m.who] && conns[m.who] !== c) try { conns[m.who].close(); } catch (e) {}
-          conns[m.who] = c; c.who = m.who; connInfo(); c.send({ t: 'state', s: pub(), ev: { type: 'hello' } }); toast(m.who + ' 휴대폰 연결됨');
-          return;
-        }
-        if (!c.who) return;
-        if (m.t === 'bet') act({ t: 'bet', who: c.who, amt: m.amt });
-        if (m.t === 'check') act({ t: 'check', who: c.who });
-        if (m.t === 'fold') act({ t: 'fold', who: c.who });
-        if (m.t === 'ctl' && duoHost) ctl(m.a);
-      });
-      c.on('close', function(){ if (conns[c.who] === c) { conns[c.who] = null; connInfo(); } });
-      c.on('error', function(){});
-    });
+    hostPeer.on('open', function(){ hostTries = 0; connInfo(); if (duoHost && !PS) selfState({ type: 'hello' }); relayHost(); });
+    hostPeer.on('connection', accept);
     hostPeer.on('disconnected', function(){ setTimeout(function(){ try { hostPeer.reconnect(); } catch (e) {} }, 1500); connInfo(); });
     hostPeer.on('error', function(err){
       if (err.type === 'unavailable-id') { // 예전 테이블 창이 아직 남아 있음 → 잠시 후 재시도
@@ -562,6 +564,67 @@ button,input{font-family:inherit}
   }
   function toastFor(local, t){ if (!local) toast(t); }
 
+  // =====================================================
+  //  중계 연결 — 통신사망(5G/LTE)이 기기끼리 직접 연결을 막을 때 공용 MQTT 서버로 우회
+  //  PeerJS 연결과 같은 모양({open, send, close, on})이라 나머지 코드는 구분하지 않음
+  // =====================================================
+  var RELAYS = URLP.get('mqtt') ? URLP.get('mqtt').split(',') : ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+  function rid(){ return Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10); }
+  function emitter(o){ var h = {}; o.on = function(e, f){ (h[e] = h[e] || []).push(f); }; o.emit = function(e, x){ (h[e] || []).slice().forEach(function(f){ f(x); }); }; return o; }
+  // 최소 MQTT 3.1.1 클라이언트 (QoS 0, 구독 1개)
+  function mqtt(url, sub, onUp, onMsg, onDown){
+    var enc = new TextEncoder(), dec = new TextDecoder(), buf = new Uint8Array(0), dead = false, seen = Date.now(), ping, ws;
+    function str(t){ var b = enc.encode(t); return [b.length >> 8, b.length & 255].concat(Array.from(b)); }
+    function pkt(type, body){ var n = body.length, l = []; do { var d = n % 128; n = Math.floor(n / 128); l.push(n ? d | 128 : d); } while (n); try { if (ws.readyState === 1) ws.send(new Uint8Array([type].concat(l, body))); } catch (e) {} }
+    function down(){ if (dead) return; dead = true; clearInterval(ping); try { ws.close(); } catch (e) {} onDown(); }
+    try { ws = new WebSocket(url, 'mqtt'); } catch (e) { setTimeout(down, 0); return { pub: function(){}, close: function(){ dead = true; } }; }
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = function(){ pkt(0x10, str('MQTT').concat([4, 2, 0, 60], str('ct' + rid()))); };
+    ws.onclose = ws.onerror = down;
+    ws.onmessage = function(e){
+      if (dead) return; seen = Date.now(); var a = new Uint8Array(e.data), nb = new Uint8Array(buf.length + a.length); nb.set(buf); nb.set(a, buf.length); buf = nb;
+      while (buf.length > 1) {
+        var len = 0, mul = 1, i = 1, b; do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while (b & 128);
+        if (buf.length < i + len) return;
+        var type = buf[0] >> 4, body = buf.slice(i, i + len); buf = buf.slice(i + len);
+        if (type === 2) { if (body[1]) { down(); return; } pkt(0x82, [0, 1].concat(str(sub), [0])); }
+        else if (type === 9) onUp();
+        else if (type === 3) { var m = null; try { m = JSON.parse(dec.decode(body.slice(2 + (body[0] << 8 | body[1])))); } catch (x) {} if (m) onMsg(m); }
+      }
+    };
+    ping = setInterval(function(){ if (Date.now() - seen > 25000) down(); else pkt(0xC0, []); }, 10000);
+    return { pub: function(topic, m){ pkt(0x30, str(topic).concat(Array.from(enc.encode(JSON.stringify(m))))); }, close: function(){ dead = true; clearInterval(ping); try { ws.close(); } catch (e) {} } };
+  }
+  function relayBase(){ return PREFIX + code; }
+  var relayOn = false;
+  function relayHost(){ if (relayOn) return; relayOn = true; RELAYS.forEach(relayListen); }
+  function relayListen(url){
+    var live = {}, q = mqtt(url, relayBase() + '/h', function(){}, function(x){
+      if (typeof x.g !== 'string' || !/^[a-z0-9]{8,20}$/.test(x.g) || !x.m) return;
+      var c = live[x.g], to = relayBase() + '/g/' + x.g;
+      if (x.m.t === 'syn') {
+        if (!c) { c = live[x.g] = emitter({ open: true, send: function(m){ q.pub(to, m); }, close: function(){ if (!c.open) return; q.pub(to, { t: 'bye' }); end(x.g); } }); accept(c); }
+        q.pub(to, { t: 'ack' });
+      } else if (!c) q.pub(to, { t: 'bye' });
+      else if (x.m.t === 'bye') end(x.g);
+      else c.emit('data', x.m);
+    }, function(){ Object.keys(live).forEach(end); setTimeout(function(){ relayListen(url); }, 3000); });
+    function end(g){ var c = live[g]; if (!c) return; delete live[g]; c.open = false; c.emit('close'); }
+  }
+  var relayIdx = 0;
+  function relayDial(){
+    var g = rid(), url = RELAYS[relayIdx % RELAYS.length], h = relayBase() + '/h', q, t;
+    var c = emitter({ relay: true, open: false, dead: false, send: function(m){ q.pub(h, { g: g, m: m }); }, close: function(){ if (c.dead) return; if (c.open) c.send({ t: 'bye' }); end(); } });
+    function end(){ if (c.dead) return; var was = c.open; c.dead = true; c.open = false; clearTimeout(t); q.close(); if (!was) { relayIdx++; preferRelay = false; } c.emit('close'); }
+    q = mqtt(url, relayBase() + '/g/' + g, function(){ c.send({ t: 'syn' }); }, function(m){
+      if (c.dead) return;
+      if (m.t === 'ack') { if (!c.open) { c.open = true; clearTimeout(t); preferRelay = true; c.emit('open'); } }
+      else if (m.t === 'bye') end(); else c.emit('data', m);
+    }, end);
+    t = setTimeout(end, 6000);
+    attach(c);
+  }
+
   // ---------- 휴대폰 연결 ----------
   var PS = null, cpeer = null, conn = null, retry = null;
   function startPhone(){
@@ -575,34 +638,46 @@ button,input{font-family:inherit}
   }
   function waitMsg(t, d){ $('p-wait-t').textContent = t; $('p-wait-d').innerHTML = d; }
   function setConn(on, t){ $('p-conn').innerHTML = ''; $('p-conn').appendChild(el('span', 'dot' + (on ? ' on' : ''))); $('p-conn').appendChild(document.createTextNode(t)); }
+  var preferRelay = false, fallback = null; // 직접 연결이 5초 안에 안 되면 중계로
   function phoneConnect(){
+    if (blocked || (conn && conn.open) || relayPending()) return;
+    if (preferRelay || typeof Peer === 'undefined') { setConn(false, '연결 중…'); relayDial(); return; }
+    if (!fallback) fallback = setTimeout(function(){ fallback = null; if (!blocked && !(conn && conn.open) && !relayPending()) relayDial(); }, 5000);
     if (typeof Peer === 'undefined') { setConn(false, '연결 불가'); return; }
     if (!cpeer || cpeer.destroyed) {
       cpeer = new Peer(PEER_OPTS);
       cpeer.on('open', dial);
       cpeer.on('disconnected', function(){ setTimeout(function(){ try { cpeer.reconnect(); } catch (e) {} }, 1500); });
-      cpeer.on('error', function(err){ if (err.type === 'peer-unavailable') { setConn(false, '테이블 대기 중'); schedule(); } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') { setConn(false, '인터넷 확인'); try { cpeer.destroy(); } catch (e) {} schedule(); } });
+      cpeer.on('error', function(err){ if ((conn && conn.open) || relayPending()) return; if (err.type === 'peer-unavailable') { setConn(false, '테이블 대기 중'); schedule(); } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') { setConn(false, '인터넷 확인'); try { cpeer.destroy(); } catch (e) {} schedule(); } });
     } else if (cpeer.open) dial();
   }
+  function relayPending(){ return !!(conn && conn.relay && !conn.dead); }
   function schedule(){ clearTimeout(retry); retry = setTimeout(phoneConnect, 2500); }
   function dial(){
-    if (conn && conn.open) return;
+    if ((conn && conn.open) || relayPending() || blocked) return;
     setConn(false, '연결 중…');
-    var c = conn = cpeer.connect(PREFIX + code + '-table', { reliable: true }); c.seen = Date.now();
-    c.on('open', function(){ if (c !== conn) return; c.seen = Date.now(); c.send({ t: 'hello', who: me }); setConn(true, '연결됨'); });
+    attach(cpeer.connect(PREFIX + code + '-table', { reliable: true }));
+  }
+  function attach(c){
+    var old = conn; conn = c; c.seen = Date.now(); if (old && old !== c) try { old.close(); } catch (e) {}
+    c.on('open', function(){ if (c !== conn) return; clearTimeout(fallback); fallback = null; c.seen = Date.now(); c.send({ t: 'hello', who: me }); setConn(true, '연결됨'); });
     c.on('data', function(m){
       if (c !== conn || !m) return; c.seen = Date.now();
       if (m.t === 'hb') { c.hb = true; try { c.send({ t: 'hb' }); } catch (e) {} return; }
       if (m.t === 'dup') { blocked = true; setConn(false, '이름 겹침'); $('p-main').hidden = true; $('p-wait').hidden = false; waitMsg(me + '은(는) 이미 쓰고 있어요', '새로고침해서 ' + other(me) + '을(를) 골라 주세요'); return; }
       onState(m);
     });
-    c.on('close', function(){ if (c !== conn) return; setConn(false, '끊김 · 다시 연결 중'); schedule(); });
+    c.on('close', function(){ if (c !== conn) return; setConn(false, PS ? '끊김 · 다시 연결 중' : '연결 중…'); schedule(); });
     c.on('error', function(){ if (c === conn) schedule(); });
   }
   var blocked = false;
+  // 베팅을 보냈는데 답(state)이 안 오면 = 막 끊긴 연결로 보낸 것 → 칩을 받침으로 돌려놓음
+  var betWait = null;
+  function betLost(amt){ betWait = null; if (!PS || PS.p[me].stack < amt) return; PLAY[me + 'P'].sel = amt; mountPlay($('p-play'), me, false); toast('베팅이 전달되지 않았어요 · 다시 밀어 주세요'); }
+  window.addEventListener('pagehide', function(){ NAMES.forEach(function(w){ var c = conns[w]; if (c && c.open) try { c.close(); } catch (e) {} }); });
   function sendHost(m){
     if (duoHost) { act({ t: m.t, who: me, amt: m.amt }); return true; }
-    if (conn && conn.open) { conn.send(m); return true; }
+    if (conn && conn.open) { conn.send(m); if (m.t === 'bet') { clearTimeout(betWait); betWait = setTimeout(betLost, 3500, m.amt); } return true; }
     toast('연결이 끊겼어요 · 다시 연결 중'); phoneConnect(); return false;
   }
   // 살아있는지 확인: 화면이 꺼지거나 앱을 바꾸면 '닫힘' 신호 없이 끊기는 일이 있어서 3초마다 신호를 주고받음
@@ -621,6 +696,7 @@ button,input{font-family:inherit}
   }, 3000);
   function onState(m){
     if (!m || m.t !== 'state') return;
+    clearTimeout(betWait); betWait = null; if (m.ev && m.ev.type === 'bet' && m.ev.who === me && PLAY[me + 'P']) PLAY[me + 'P'].sel = 0;
     var prev = PS; PS = m.s; store('chip_phone_' + code, JSON.stringify(PS));
     $('p-wait').hidden = true; $('p-main').hidden = false;
     var ev = m.ev || {};
